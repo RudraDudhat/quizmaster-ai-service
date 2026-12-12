@@ -65,14 +65,14 @@ public class AdminAiService {
                 - FILL_IN_THE_BLANK: the question contains exactly one blank written as "____"; no options; correctAnswer is the word or short phrase that fills it.
                 - ORDERING: ask the student to put 3 to 6 items in order; options hold the items IN THE CORRECT ORDER, every isCorrect=true. Say what the order is based on (e.g. "from first to last").
                 - MATCH_THE_FOLLOWING: 3 to 6 pairs in "pairs" (left = term, right = what it matches); every left and every right is unique; no options.
-                - CODE_SNIPPET: put a short, runnable code snippet (under 25 lines) in "code" and its language in "codeLanguage"; the question asks about it (output, bug, behaviour); exactly 4 options with 1 isCorrect=true.
+                - CODE_SNIPPET: put a short, complete, runnable code snippet (under 25 lines) in "code" and its language in "codeLanguage". Format the code exactly as it would appear in an editor: one statement per line, separated with real line breaks (\\n), indented with 4 spaces per level, and nothing left out (for Java include the full "public class ..." line). Never put the whole program on one line; the question asks about it (output, bug, behaviour); exactly 4 options with 1 isCorrect=true.
                 - For every type, leave fields that don't apply empty ("" or []).
                 - explanation: 1–3 sentences on why the answer is right. hint: nudges without giving the answer away.
                 - Wrong options must be plausible to someone who hasn't learned the topic.
                 - If study material is attached, write questions ONLY from that material and fill sourceNote with where it comes from (section, heading or page). Otherwise sourceNote is "".
                 - If the request is not about creating educational questions, return an empty questions list.
                 - marks: weigh each question by the effort it takes (a true/false is worth less than an essay). When a total is given, the marks must add up to exactly that total.
-                - seconds: a fair time for an average student to read and answer that one question. When a time budget is given, all seconds together must fit inside it.
+                - seconds: most questions get 0, meaning no limit of their own (the quiz timer covers them). Give a limit only to a question that really needs one: a quick-recall fact meant to be answered fast, or a long task (code, calculation, ordering, matching, essay) that should not eat the rest of the quiz. Then use a fair time for an average student. When a time budget is given, all non-zero seconds together must fit inside it.
                 """;
         StringBuilder ask = new StringBuilder();
         ask.append("Write ").append(n).append(" questions. Difficulty: ").append(diff).append(".\n");
@@ -81,7 +81,7 @@ public class AdminAiService {
         if (hasFile) ask.append("Use the attached study material.\n");
         if (plan.hasMarks()) ask.append("Total marks for these ").append(n).append(" questions: ").append(fmt(plan.totalMarks())).append(" (the marks must add up to exactly this).\n");
         if (plan.perQuestionTime()) {
-            ask.append("Give every question its own time limit in seconds.\n");
+            ask.append("Give a time limit in seconds only to the questions that need one; set seconds to 0 for the rest.\n");
             if (plan.hasBudget()) ask.append("Time budget for all ").append(n).append(" questions together: ").append(plan.timeBudgetSeconds()).append(" seconds.\n");
         }
 
@@ -101,12 +101,12 @@ public class AdminAiService {
                 "hint", str("A hint that doesn't give the answer away"),
                 "difficulty", enumOf("Difficulty", DIFFICULTIES.toArray(String[]::new)),
                 "sourceNote", str("Where in the material this comes from, or empty"),
-                "code", str("CODE_SNIPPET: the code; otherwise empty"),
+                "code", str("CODE_SNIPPET: the code, multi-line with line breaks and 4-space indentation; otherwise empty"),
                 "codeLanguage", str("CODE_SNIPPET: language such as java or python; otherwise empty"),
                 "pairs", array(object(props("left", str("Term"), "right", str("What it matches")), "left", "right"),
                         "MATCH_THE_FOLLOWING: the pairs; otherwise empty"),
                 "marks", number("Marks for this question"),
-                "seconds", integer("Seconds a student gets for this question")),
+                "seconds", integer("Seconds a student gets for this question, or 0 for no limit of its own")),
                 "questionType", "questionText", "options", "correctAnswer", "explanation", "hint", "difficulty", "sourceNote", "code", "codeLanguage", "pairs", "marks", "seconds");
         Map<String, Object> schema = object(props("questions", array(question, "Generated questions")), "questions");
 
@@ -153,17 +153,6 @@ public class AdminAiService {
             case "MCQ_MULTI", "SHORT_ANSWER", "FILL_IN_THE_BLANK" -> 2;
             case "ORDERING", "MATCH_THE_FOLLOWING", "CODE_SNIPPET" -> 3;
             default -> 4; // ESSAY
-        };
-    }
-
-    private static int typeSeconds(String type) {
-        return switch (type) {
-            case "TRUE_FALSE" -> 20;
-            case "MCQ_SINGLE" -> 45;
-            case "MCQ_MULTI", "SHORT_ANSWER", "FILL_IN_THE_BLANK" -> 60;
-            case "ORDERING", "MATCH_THE_FOLLOWING" -> 90;
-            case "CODE_SNIPPET" -> 120;
-            default -> 300; // ESSAY
         };
     }
 
@@ -223,16 +212,69 @@ public class AdminAiService {
         for (int i = 0; i < s.length; i++) {
             Map<String, Object> q = qs.get(i);
             double v = (double) q.get("seconds");
-            s[i] = (int) Math.max(10, Math.min(1800, v > 0 ? v : typeSeconds(String.valueOf(q.get("questionType")))));
+            // 0 = the AI chose no limit for this question; keep it that way
+            s[i] = v > 0 ? (int) Math.max(10, Math.min(1800, v)) : 0;
             sum += s[i];
         }
         if (plan.hasBudget() && sum > plan.timeBudgetSeconds()) {
             double f = (double) plan.timeBudgetSeconds() / sum;
-            for (int i = 0; i < s.length; i++) s[i] = Math.max(10, (int) Math.floor(s[i] * f / 5) * 5);
+            for (int i = 0; i < s.length; i++) if (s[i] > 0) s[i] = Math.max(10, (int) Math.floor(s[i] * f / 5) * 5);
         } else {
-            for (int i = 0; i < s.length; i++) s[i] = Math.max(10, (int) Math.round(s[i] / 5.0) * 5);
+            for (int i = 0; i < s.length; i++) if (s[i] > 0) s[i] = Math.max(10, (int) Math.round(s[i] / 5.0) * 5);
         }
-        for (int i = 0; i < s.length; i++) qs.get(i).put("seconds", s[i]);
+        for (int i = 0; i < s.length; i++) qs.get(i).put("seconds", s[i] > 0 ? s[i] : null);
+    }
+
+    /**
+     * Safety net: if the AI squashed brace-style code (Java, C, JS...) onto one line,
+     * break it into lines and indent it so students can read it.
+     */
+    static String formatCode(String code, String lang) {
+        if (code == null || code.isBlank()) return "";
+        String c = code.replace("\r\n", "\n").replace("\t", "    ");
+        if (c.contains("\n") || !c.contains("{")) return c.strip();
+        String l = lang == null ? "" : lang.toLowerCase(Locale.ROOT);
+        if (l.startsWith("py") || l.equals("ruby") || l.equals("sql")) return c.strip();
+        StringBuilder out = new StringBuilder();
+        StringBuilder line = new StringBuilder();
+        int depth = 0, parens = 0, inline = 0;
+        char quote = 0;
+        for (int i = 0; i < c.length(); i++) {
+            char ch = c.charAt(i);
+            if (quote != 0) {
+                line.append(ch);
+                if (ch == '\\' && i + 1 < c.length()) line.append(c.charAt(++i));
+                else if (ch == quote) quote = 0;
+                continue;
+            }
+            switch (ch) {
+                case '"', '\'', '`' -> { quote = ch; line.append(ch); }
+                case '(' -> { parens++; line.append(ch); }
+                case ')' -> { parens = Math.max(0, parens - 1); line.append(ch); }
+                case '{' -> {
+                    String t = line.toString().strip();
+                    // array / object literals like "int[] a = {1, 2}" stay on one line
+                    if (inline > 0 || parens > 0 || t.endsWith("=") || t.endsWith("]") || t.endsWith(",")) { inline++; line.append('{'); }
+                    else { line.append(" {"); flush(out, line, depth); depth++; }
+                }
+                case '}' -> {
+                    if (inline > 0) { inline--; line.append('}'); break; }
+                    flush(out, line, depth); depth = Math.max(0, depth - 1); line.append('}'); flush(out, line, depth);
+                }
+                case ';' -> { line.append(';'); if (parens == 0 && inline == 0) flush(out, line, depth); }
+                default -> line.append(ch);
+            }
+        }
+        flush(out, line, depth);
+        // "}" followed by else/catch/finally/while reads better on the same line
+        return out.toString().replaceAll("\\}\\n\\s*(else|catch|finally|while)\\b", "} $1").strip();
+    }
+
+    private static void flush(StringBuilder out, StringBuilder line, int depth) {
+        String t = line.toString().strip().replaceAll("\\s+\\{$", " {").replaceAll("^\\{$", "{");
+        line.setLength(0);
+        if (t.isEmpty()) return;
+        out.append("    ".repeat(depth)).append(t).append('\n');
     }
 
     /** Keep only questions that are complete and consistent; fix small issues. */
@@ -304,7 +346,7 @@ public class AdminAiService {
             out.put("correctAnswer", Maps.str(q, "correctAnswer"));
         }
         if ("CODE_SNIPPET".equals(type)) {
-            out.put("code", Maps.str(q, "code"));
+            out.put("code", formatCode(Maps.str(q, "code"), Maps.str(q, "codeLanguage")));
             out.put("codeLanguage", Maps.str(q, "codeLanguage").isBlank() ? "text" : Maps.str(q, "codeLanguage").toLowerCase(Locale.ROOT));
         }
         if ("MATCH_THE_FOLLOWING".equals(type)) out.put("pairs", q.get("__pairs"));
